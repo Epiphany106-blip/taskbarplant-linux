@@ -24,7 +24,7 @@ find_package(Qt6 6.4 QUIET COMPONENTS DBus)
 #  判定放在构建期（生成 version.h），不是 configure 期 —— configure 会被
 #  CMake 缓存，打完 tag 重新编译不一定触发 configure，版本号会停在旧值。
 # -----------------------------------------------------------------------------
-set(TBP_BASE_VERSION "1.3.0")
+set(TBP_BASE_VERSION "1.3.1")
 set(TBP_VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/tbp_version.h")
 
 # CI 在 tag 构建时显式传入 tag 名（-DTBP_VERSION_OVERRIDE=v1.3.0-rc.2）。
