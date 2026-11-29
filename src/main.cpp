@@ -1931,6 +1931,31 @@ static int PlantSnowSpots(PlantType t, SnowSpot* spots, int maxSpots)
     return n;
 }
 
+// 浇水动画（上游 DrawWaterAnim）：几串水滴从植物上方落到泥土里。
+// 画在花盆局部坐标里，所以跟着花盆一起旋转 / 缩放。
+//
+// 这和"植物被水浇得晃一下"是两回事：晃动是物理（一次冲量 + 弹簧衰减），
+// 这里只是视觉上的落水线。之前移植版漏了这一块，浇水只有晃动、看不见水。
+static void DrawWaterAnimLocal(QPainter& g, const Pot& p)
+{
+    if (p.waterAnim <= 0.0f) return;
+
+    const float prog = 1.0f - p.waterAnim / WATER_DURATION;    // 0 -> 1
+    const QColor water      = C(92, 176, 232);
+    const QColor waterLight = C(188, 228, 252);
+
+    const float topY = -PlantHeight(p.plant) * 0.85f - 20.0f;
+    const float botY = -POT_H * 0.5f + 2.0f;                   // 土面
+    for (int i = 0; i < 7; ++i) {
+        // 每条水线错开相位，循环下落
+        const float phase = fmodf(prog * 2.4f + (float)i * 0.143f, 1.0f);
+        const float x = SnapPx(-24.0f + (float)i * 8.0f);
+        const float y = SnapPx(topY + (botY - topY) * phase);
+        FillRectF(g, water,      x, y, PIX, PIX * 2.0f);
+        FillRectF(g, waterLight, x, y, PIX, PIX);
+    }
+}
+
 // 植物冠层上的积雪：只在真实冠层顶上铺交错白格，雪厚时再叠一行；盆沿再积一条。
 // 画在花盆局部坐标系里（随花盆一起旋转、缩放）。
 static void DrawSnowCapLocal(QPainter& g, const Pot& p)
@@ -2680,6 +2705,7 @@ void PotWindow::paintEvent(QPaintEvent* ev)
         g.rotate(b.angle * 57.2957795f);
         DrawPlantLocal(g, -phh + 3.0f, p.plant, p.sway, p.poking, now);
         DrawPotLocal(g);
+        DrawWaterAnimLocal(g, p);    // 浇水时从上方落下的水线
         DrawSnowCapLocal(g, p);      // 植物冠层 / 盆沿上的积雪
         g.restore();
 
