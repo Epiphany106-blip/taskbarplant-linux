@@ -1656,6 +1656,54 @@ static void SpawnSplash(float x, float y, int count)
     }
 }
 
+// -----------------------------------------------------------------------------
+//  揪云朵（上游 v3.8.4）：按住云带往外拖，会从云上揪出一块跟着走。
+//
+//  手感照"水滴离开水面"做：云块被云颈这根液体弹簧拽着，越拉越细，
+//  拉满或远处松手"啪"地崩断（云块抖着收圆、云带断口起涟漪）；
+//  近处松手则弹回融合，像水滴落回水面。
+//
+//  移植上唯一的难点在输入：上游靠 UpdateLayeredWindow 的逐像素 alpha，
+//  云带本身就是不透明像素、天然可点；本移植版的 XShape 输入区域只覆盖花盆，
+//  所以要把云带那一条显式并进输入区域，否则点不到。
+// -----------------------------------------------------------------------------
+struct CloudGrab {
+    bool  on         = false;   // 有可见云块（抓着 / 回归中 / 消散中）
+    bool  dragging   = false;   // 按住拖动中
+    bool  returning  = false;   // 松手后正在融合回云带
+    bool  pinched    = false;   // 云颈已掐断
+    float x = 0.0f, y = 0.0f;   // 云块位置（弹簧积分，不钉死在鼠标上）
+    float vx = 0.0f, vy = 0.0f;
+    float mx = 0.0f, my = 0.0f; // 拖动中的鼠标位置（弹簧目标）
+    float srcX = 0.0f, srcY = 0.0f;   // 从云带揪出的锚点
+    float alpha = 0.0f;         // 0~1，消散时渐隐
+    float neck = 0.0f;          // 云颈拉伸进度（1 = 掐断）
+    float wob = 0.0f;           // 掐断后回弹振荡幅度
+    float wobPhase = 0.0f;
+    float recoil = 0.0f;        // 云带回弹涟漪幅度
+    float recoilPhase = 0.0f;
+};
+static CloudGrab g_cgrab;
+
+// 鼠标是否按在云带上：命中返回区域下标并给出揪出点，否则 -1
+static int CloudGrabAt(const std::vector<Pot>& pots, int winW, float floorY,
+                       float mx, float my, float& srcX, float& srcY)
+{
+    if (g_precip < 0.15f) return -1;            // 云还没显形
+    RebuildWeatherZones(pots, winW, floorY);
+    for (size_t zi = 0; zi < g_zones.size(); ++zi) {
+        const WeatherZone& z = g_zones[zi];
+        if (z.r - z.l < 60.0f) continue;
+        if (mx >= z.l - 16.0f && mx <= z.r + 16.0f &&
+            my >= z.top - 36.0f && my <= z.top + 6.0f) {
+            srcX = Clampf(mx, z.l + 24.0f, z.r - 24.0f);
+            srcY = z.top - 6.0f;
+            return (int)zi;
+        }
+    }
+    return -1;
+}
+
 static void UpdateWeather(float dt, std::vector<Pot>& pots, int winW, float floorY, float now)
 {
     // ---- 调度：晴天每 20 秒掷一次骰子，35% 雨 / 17% 雪 ----
@@ -1810,6 +1858,76 @@ static void UpdateWeather(float dt, std::vector<Pot>& pots, int winW, float floo
         g_puddle = Clampf(g_puddle - dt * 0.12f, 0.0f, PUDDLE_MAX);
     } else {
         g_puddle = Clampf(g_puddle - dt * 0.20f, 0.0f, PUDDLE_MAX);
+    }
+
+    // ---- 揪出来的云块：表面张力物理 ----
+    // 云块不钉在鼠标上，而是被云颈这根"液体弹簧"拽着走：拖得越远云颈越细，
+    // 拉满或远处松手都会掐断；近处松手像水滴回水面，加速弹回、带一点过冲。
+    if (g_cgrab.recoil > 0.0f) {          // 云带回弹涟漪（云块没了也继续播完）
+        g_cgrab.recoil = Clampf(g_cgrab.recoil - dt * 2.4f, 0.0f, 1.0f);
+        g_cgrab.recoilPhase += dt * 27.0f;
+    }
+    if (g_cgrab.on) {
+        CloudGrab& cg = g_cgrab;
+        if (cg.wob > 0.0f) {              // 掐断后的回弹抖动
+            cg.wob = Clampf(cg.wob - dt * 2.0f, 0.0f, 1.0f);
+            cg.wobPhase += dt * 25.0f;
+        }
+        const float dx = cg.x - cg.srcX, dy = cg.y - cg.srcY;
+        const float dist = sqrtf(dx * dx + dy * dy);
+        const float REST  = 30.0f;        // 云颈自由长度：两朵贴着时不算拉伸
+        const float PINCH = 70.0f;        // 刚分离即绷断：云颈几乎来不及被看见
+
+        if (cg.dragging) {
+            cg.alpha = 1.0f;
+            // 光标用弹簧拽着云块：云颈越紧跟随越迟钝（快速甩动时明显滞后）
+            const float follow = 420.0f * (cg.pinched ? 1.0f : (1.0f - 0.5f * cg.neck));
+            cg.vx += ((cg.mx - cg.x) * follow - cg.vx * 30.0f) * dt;
+            cg.vy += ((cg.my - cg.y) * follow - cg.vy * 30.0f) * dt;
+            // 云颈张力：把云块往回拽，二次方 —— 越接近掐断回拽越凶
+            if (!cg.pinched && dist > 1.0f) {
+                const float pull = 520.0f * cg.neck * cg.neck;
+                cg.vx -= dx / dist * pull * dt;
+                cg.vy -= dy / dist * pull * dt;
+            }
+            cg.x += cg.vx * dt;
+            cg.y += cg.vy * dt;
+            if (!cg.pinched) {
+                cg.neck = Clampf((dist - REST) / (PINCH - REST), 0.0f, 1.0f);
+                if (cg.neck >= 1.0f) {    // 掐断：云块获得一点向外的初速度
+                    cg.pinched = true;
+                    cg.wob = 1.0f;
+                    cg.recoil = 1.0f;
+                    cg.recoilPhase = 0.0f;
+                    if (dist > 1.0f) {
+                        cg.vx += dx / dist * 70.0f;
+                        cg.vy += dy / dist * 70.0f;
+                    }
+                }
+            }
+        } else if (cg.returning) {
+            // 融合回去：欠阻尼弹簧 —— 被吸向锚点、略微冲过头，然后被云带吞掉
+            cg.vx += ((cg.srcX - cg.x) * 900.0f - cg.vx * 27.0f) * dt;
+            cg.vy += ((cg.srcY - cg.y) * 900.0f - cg.vy * 27.0f) * dt;
+            cg.x += cg.vx * dt;
+            cg.y += cg.vy * dt;
+            cg.neck = Clampf((dist - REST) / (PINCH - REST), 0.0f, 1.0f);
+            const float ddx = cg.srcX - cg.x, ddy = cg.srcY - cg.y;
+            if (ddx * ddx + ddy * ddy < 16.0f * 16.0f) {   // 吸进云带：落点起涟漪
+                cg.on = false;
+                cg.recoil = 1.0f;
+                cg.recoilPhase = 0.0f;
+            }
+        } else {
+            // 掐断后消散：渐隐 + 带着残余速度轻轻上浮
+            cg.alpha -= dt * 1.1f;
+            cg.x += cg.vx * dt;
+            cg.y += cg.vy * dt - dt * 14.0f;
+            const float damp = 1.0f - Clampf(dt * 1.2f, 0.0f, 1.0f);
+            cg.vx *= damp;
+            cg.vy *= damp;
+            if (cg.alpha <= 0.0f) cg.on = false;
+        }
     }
 }
 
@@ -2021,6 +2139,65 @@ static void DrawClouds(QPainter& g, const std::vector<Pot>& pots,
         }
         // 底部阴影条：压出云的厚度
         FillRectF(g, cloudShade, z.l, base - PIX, zw, PIX);
+    }
+
+    // 云带在断口 / 融入口的回弹涟漪：掐断或吸回的瞬间在锚点顶起鼓包，
+    // 上下晃几下才平复 —— 像水面放开后的那几颤
+    if (g_cgrab.recoil > 0.005f) {
+        const float rc  = g_cgrab.recoil;
+        const float bob = sinf(g_cgrab.recoilPhase) * 5.0f * rc;
+        FillPixelEllipse(g, cloud, g_cgrab.srcX,
+                         g_cgrab.srcY - 6.0f + bob, 24.0f, 11.0f + 5.0f * rc);
+        FillPixelEllipse(g, cloud, g_cgrab.srcX - 14.0f,
+                         g_cgrab.srcY - 2.0f + bob, 12.0f, 8.0f + 3.0f * rc);
+        FillPixelEllipse(g, cloud, g_cgrab.srcX + 14.0f,
+                         g_cgrab.srcY - 2.0f + bob, 12.0f, 8.0f + 3.0f * rc);
+        FillPixelEllipse(g, cloudLight, g_cgrab.srcX + 3.0f,
+                         g_cgrab.srcY - 12.0f + bob, 10.0f, 4.0f);
+    }
+
+    // 被揪出来的云块：未掐断时靠一段"液桥"云颈连回云带 ——
+    // 两头粗、中间细的凹轮廓，越拉越细，掐断瞬间整段消失（不是一条长拉丝）
+    if (g_cgrab.on && g_cgrab.alpha > 0.02f) {
+        const int a = (int)(Clampf(g_cgrab.alpha, 0.0f, 1.0f) * 185.0f);
+        const QColor body  = C(210, 220, 238, a);
+        const QColor light = C(248, 250, 254, a);
+
+        const float dx = g_cgrab.x - g_cgrab.srcX;
+        const float dy = g_cgrab.y - g_cgrab.srcY;
+        const float dist = sqrtf(dx * dx + dy * dy);
+        const float ux = dist > 1.0f ? dx / dist : 0.0f;
+        const float uy = dist > 1.0f ? dy / dist : 1.0f;
+
+        // 液桥只在两朵的重叠区里存在（< 52px），一闪而过；再远就该断了，绝不画长线
+        if (!g_cgrab.pinched && (g_cgrab.dragging || g_cgrab.returning) &&
+            dist > 12.0f && dist < 52.0f) {
+            const float t    = g_cgrab.neck;
+            const float rMid = 7.0f - 3.4f * powf(t, 0.75f);  // 中段 7 → 3.6，始终是"肉"
+            const float rEnd = 13.0f - 3.5f * t;              // 两端根部
+            const int   steps = (int)(dist / 3.0f);           // 间距 3px，斜线上不出虚线感
+            for (int i = 0; i <= steps; ++i) {
+                const float s = (float)i / (float)steps;
+                const float c = fabsf(2.0f * s - 1.0f);        // 0=中段 1=两端
+                const float r = rMid + (rEnd - rMid) * powf(c, 1.8f);
+                const float px = g_cgrab.srcX + dx * s;
+                const float py = g_cgrab.srcY + dy * s;
+                FillPixelEllipse(g, body, px, py, r, r * 0.82f);
+                if (r > 8.5f)                                   // 颈顶细高光，"润"的感觉
+                    FillPixelEllipse(g, light, px, py - r * 0.40f, r * 0.34f, r * 0.24f);
+            }
+        }
+
+        // 云块本体：连着云颈时沿拉力方向被抻长；掐断后靠衰减振荡回弹成圆
+        const float shrink = 1.0f - 0.25f * (g_cgrab.pinched ? 1.0f : g_cgrab.neck);
+        const float strain = g_cgrab.pinched ? 0.0f : g_cgrab.neck;
+        const float w  = g_cgrab.wob * sinf(g_cgrab.wobPhase);
+        const float ex = (1.0f + 0.40f * strain * ux * ux) * (1.0f + 0.22f * w);
+        const float ey = (1.0f + 0.40f * strain * uy * uy) * (1.0f - 0.22f * w);
+        FillPixelEllipse(g, body,  g_cgrab.x,         g_cgrab.y,        24.0f * shrink * ex, 9.0f * shrink * ey);
+        FillPixelEllipse(g, body,  g_cgrab.x - 14.0f, g_cgrab.y + 3.0f, 13.0f * shrink * ex, 7.0f * shrink * ey);
+        FillPixelEllipse(g, body,  g_cgrab.x + 14.0f, g_cgrab.y + 3.0f, 13.0f * shrink * ex, 7.0f * shrink * ey);
+        FillPixelEllipse(g, light, g_cgrab.x + 3.0f,  g_cgrab.y - 4.0f, 11.0f * shrink * ex, 5.0f * shrink * ey);
     }
 }
 
@@ -2523,6 +2700,19 @@ void PotWindow::updateInputMask()
     g_capOnly = false;
     pg.end();
 
+    // 云带要能点（揪云朵，上游 v3.8.4）。
+    // 上游靠 UpdateLayeredWindow 的逐像素 alpha，云是不透明像素、天然可点；
+    // 本移植版的输入区域是按花盆描出来的，所以得把云带那一条显式并进来。
+    // 代价：下雨下雪时这一条不再穿透给下层窗口 —— 和上游语义一致。
+    if (g_precip >= 0.15f) {
+        RebuildWeatherZones(pots, m_garden->winW(), m_garden->floorY());
+        for (const WeatherZone& z : g_zones) {
+            if (z.r - z.l < 60.0f) continue;
+            region = region.united(QRect((int)(z.l - 16.0f), (int)(z.top - 36.0f),
+                                         (int)(z.r - z.l) + 32, 42));
+        }
+    }
+
     region = region.intersected(rect());
 
     // ------------------------------------------------------------------------
@@ -2587,6 +2777,18 @@ void PotWindow::updateInputMask()
             cur = cur.united(QRect((int)z.l - 40, (int)z.top - 46,
                                    (int)(z.r - z.l) + 80, 50));
         }
+    }
+
+    // 揪出来的云块可能被拖到离云带很远的地方，必须单独算一块
+    if (g_cgrab.on && g_cgrab.alpha > 0.02f) {
+        const float x0 = (g_cgrab.x < g_cgrab.srcX ? g_cgrab.x : g_cgrab.srcX) - 60.0f;
+        const float x1 = (g_cgrab.x > g_cgrab.srcX ? g_cgrab.x : g_cgrab.srcX) + 60.0f;
+        const float y0 = (g_cgrab.y < g_cgrab.srcY ? g_cgrab.y : g_cgrab.srcY) - 46.0f;
+        const float y1 = (g_cgrab.y > g_cgrab.srcY ? g_cgrab.y : g_cgrab.srcY) + 34.0f;
+        cur = cur.united(QRect((int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0)));
+    }
+    if (g_cgrab.recoil > 0.005f) {
+        cur = cur.united(QRect((int)g_cgrab.srcX - 40, (int)g_cgrab.srcY - 40, 80, 60));
     }
 
     cur = cur.intersected(rect());
@@ -2754,12 +2956,38 @@ void PotWindow::mousePressEvent(QMouseEvent* e)
         e->accept();
         return;
     }
+
+    // 揪云朵（上游 v3.8.4）：没点到花盆时，按住云带可以揪出一块
+    float srcX = 0.0f, srcY = 0.0f;
+    if (CloudGrabAt(m_garden->pots(), m_garden->winW(), m_garden->floorY(),
+                    mx, my, srcX, srcY) >= 0) {
+        g_cgrab = CloudGrab();
+        g_cgrab.on       = true;
+        g_cgrab.dragging = true;
+        g_cgrab.x  = mx;            // 初始云块就在鼠标处
+        g_cgrab.y  = my;
+        g_cgrab.mx = mx;            // 弹簧目标 = 鼠标
+        g_cgrab.my = my;
+        g_cgrab.srcX  = srcX;
+        g_cgrab.srcY  = srcY;
+        g_cgrab.alpha = 1.0f;
+        e->accept();
+        return;
+    }
+
     e->ignore();
 }
 
 void PotWindow::mouseMoveEvent(QMouseEvent* e)
 {
     QPointF pos = e->position();
+    // 揪云朵：只更新光标目标点，云块本体由弹簧积分跟随
+    if (g_cgrab.on && g_cgrab.dragging) {
+        g_cgrab.mx = (float)pos.x();
+        g_cgrab.my = (float)pos.y();
+        e->accept();
+        return;
+    }
     m_garden->dragTo((float)pos.x(), (float)pos.y());
     e->accept();
 }
@@ -2767,6 +2995,34 @@ void PotWindow::mouseMoveEvent(QMouseEvent* e)
 void PotWindow::mouseReleaseEvent(QMouseEvent* e)
 {
     if (e->button() != Qt::LeftButton) { e->ignore(); return; }
+
+    // 揪云朵松手：没掐断且离锚点近 → 弹回云带融合；
+    // 其余情况 → 云颈当场绷断，云块独立成朵再慢慢飘散
+    if (g_cgrab.on && g_cgrab.dragging) {
+        g_cgrab.dragging = false;
+        const float dx = g_cgrab.x - g_cgrab.srcX;
+        const float dy = g_cgrab.y - g_cgrab.srcY;
+        const float d2 = dx * dx + dy * dy;
+        if (!g_cgrab.pinched && d2 < 140.0f * 140.0f) {
+            g_cgrab.returning = true;
+        } else {
+            g_cgrab.returning = false;
+            if (!g_cgrab.pinched) {       // 远处松手 = 云颈自己绷断
+                g_cgrab.pinched = true;
+                g_cgrab.wob = 1.0f;
+                g_cgrab.recoil = 1.0f;
+                g_cgrab.recoilPhase = 0.0f;
+                const float d = sqrtf(d2);
+                if (d > 1.0f) {
+                    g_cgrab.vx += dx / d * 60.0f;
+                    g_cgrab.vy += dy / d * 60.0f;
+                }
+            }
+        }
+        e->accept();
+        return;
+    }
+
     m_garden->endDrag();
     e->accept();
 }

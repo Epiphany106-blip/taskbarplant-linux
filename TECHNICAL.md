@@ -369,6 +369,42 @@ else                         { moisture = 1.0f; }
 
 缺水掉枯叶同样加 `!m_editMode`。不然摆到一半植物开始掉叶子，看着像坏了。
 
+### 揪云朵：输入区域是移植版独有的麻烦
+
+上游 v3.8.4 加了「按住云带揪出一块云」。物理和绘制整段照搬：云块被弹簧拽着、中间一段两头粗中间细的液桥、`PINCH = 70px` 绷断、近处松手 `140px` 内弹回融合。
+
+**移植版的难点不在物理，在输入。**
+
+上游是 `WS_EX_LAYERED + UpdateLayeredWindow` 的逐像素透明窗口：**alpha = 0 的像素自动穿透，alpha > 0 的像素自动接收点击**。云是半透明像素，所以天然可点，上游一行代码都不用写。
+
+本移植版是 XShape 精确输入区域，`applyInputShape()` 只把花盆描出来的矩形塞进去。云带不在这张表里，**点上去直接穿透给下层窗口**，根本收不到事件。
+
+修法：`updateInputMask()` 里在花盆区域之外，把云带那一条显式并进输入区域：
+
+```cpp
+if (g_precip >= 0.15f) {                    // 和 CloudGrabAt 的阈值保持一致
+    RebuildWeatherZones(pots, winW, floorY);
+    for (const WeatherZone& z : g_zones)
+        region = region.united(QRect(z.l - 16, z.top - 36, z.r - z.l + 32, 42));
+}
+```
+
+**这个代价必须说清楚**：下雨下雪时，云带那 42px 高的横条不再穿透，点它不会传到下层窗口。上游同样如此（那块像素不透明），所以语义一致，但移植版的穿透感一直比上游强，这里是个例外。
+
+阈值 `0.15f` 必须和 `CloudGrabAt()` 里的一致。不一致会出现「看得见云但点不中」或者「云还没显形就能揪」。
+
+### Qt 升级后 CMake 缓存会失效
+
+Tumbleweed 把 Qt 6.12.0 升到 6.12.1 之后，链接直接失败：
+
+```
+/usr/bin/ld.bfd: 找不到 /usr/lib64/libQt6Gui.so.6.12.0
+```
+
+不是系统缺库——`libQt6Gui.so.6.12.1` 好好地在那儿。是 **CMake 缓存里存着 Qt 导入目标的绝对路径**（`/usr/lib64/libQt6Gui.so.6.12.0`），升级后这些路径全成了悬空引用，而 `cmake -S . -B build` 不会更新已缓存的路径。
+
+解法只有一条：`rm -rf build` 重新 configure。遇到「源码没动、昨天还能编」的链接错误，先怀疑这个。
+
 ## 单盆缩放：不改函数签名的代价
 
 十七种植物的绘制函数都用全局 `g_scale` 换算 `PIX`。要给单个花盆加缩放，最干净的办法是不动它们——绘制前后临时把 `g_scale` 换成 `g_baseScale * p.scale`，画完还原：
